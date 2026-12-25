@@ -1,4 +1,4 @@
-APP_VERSION = "3.4"
+APP_VERSION = "3.3"
 require "import"
 import "android.widget.*"
 import "android.view.*"
@@ -13930,7 +13930,7 @@ local function avWorker(ctxObj, optsStr)
         scrollContent.setPadding(40, 40, 40, 40)
         scrollView.addView(scrollContent)
         local devTV = TextView(ctx)
-        setT(devTV, "Developers: Sabir Jamil & Prince Nabeel")
+        setT(devTV, "Developer: Prince Nabeel")
         devTV.setGravity(Gravity.CENTER)
         devTV.setTextSize(14)
         devTV.setTextColor(0xFF666666)
