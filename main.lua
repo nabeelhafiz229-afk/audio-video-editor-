@@ -1,4 +1,4 @@
-APP_VERSION = "3.0"
+APP_VERSION = "3.1"
 require "import"
 import "android.widget.*"
 import "android.view.*"
