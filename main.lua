@@ -1,4 +1,4 @@
-APP_VERSION = "3.5"
+APP_VERSION = "3.3"
 require "import"
 import "android.widget.*"
 import "android.view.*"
@@ -6761,7 +6761,53 @@ local function avWorker(ctxObj, optsStr)
         opNote = table.concat(parts, "\n")
        elseif OP == 0 then
         outName = "Extracted_" .. timestamp .. ".m4a"
-        copySingleTrack(pfd, getDownloadPath(outName), "audio/")
+        local outPath = getDownloadPath(outName)
+        pcall(function() pfd.close() end)
+        local temp = tmpFile("ext_in_" .. timestamp)
+        local pcm = tmpFile("ext_" .. timestamp .. ".pcm")
+        local okX, errX = pcall(function()
+          local ins = ctx.getContentResolver().openInputStream(primary_file_uri)
+          local outs = luajava.bindClass("java.io.FileOutputStream")(temp)
+          copyStream(ins, outs)
+          outs.close()
+          ins.close()
+          local PFD = luajava.bindClass("android.os.ParcelFileDescriptor")
+          local function openTemp() return PFD.open(File(temp), 268435456) end
+          local ex = MediaExtractor()
+          local fd = openTemp()
+          ex.setDataSource(fd.getFileDescriptor())
+          local found = {}
+          local audioMime = nil
+          for i = 0, ex.getTrackCount() - 1 do
+            local mime = tostring(ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME))
+            found[#found + 1] = mime
+            if not audioMime and mime:find("^audio/") then audioMime = mime end
+          end
+          ex.release()
+          fd.close()
+          if not audioMime then
+            error("This phone cannot find an audio track in this file. Tracks found: " ..
+            (#found > 0 and table.concat(found, ", ") or "none"), 0)
+          end
+          local copied = false
+          if audioMime == "audio/mp4a-latm" then
+            copied = pcall(function() copySingleTrack(openTemp(), outPath, "audio/") end)
+          end
+          if not copied then
+            pcall(function() File(outPath).delete() end)
+            local dfd = openTemp()
+            local rate, ch = decodeAudioToPcm(dfd, pcm, function(v) setProgress(v * 0.5) end, primary_file_duration, false)
+            pcall(function() dfd.close() end)
+            if not rate then error("Could not decode the audio (" .. audioMime .. ")", 0) end
+            encodePcmToM4a(pcm, outPath, rate, ch, 160000, function(v) setProgress(50 + v * 0.45) end)
+          end
+        end)
+        pcall(function() File(temp).delete() end)
+        pcall(function() File(pcm).delete() end)
+        if not okX then
+          pcall(function() File(outPath).delete() end)
+          error(errX, 0)
+        end
        elseif OP == 3 and optQ == 0 then
         outName = "Silent_" .. timestamp .. ".mp4"
         copySingleTrack(pfd, getDownloadPath(outName), "video/")
