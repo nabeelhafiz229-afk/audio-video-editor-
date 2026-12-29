@@ -1,4 +1,4 @@
-APP_VERSION = "3.6"
+APP_VERSION = "3.7"
 require "import"
 import "android.widget.*"
 import "android.view.*"
@@ -9971,6 +9971,17 @@ local function avWorker(ctxObj, optsStr)
       pfd.close()
       videoPreviewPlayer.setOnPreparedListener(MediaPlayer.OnPreparedListener{
         onPrepared = function(mp)
+          BG.readyPlayer = videoPreviewPlayer
+          if BG.pending then
+            BG.seekTo(BG.pending)
+            BG.pending = nil
+          end
+          if BG.startPaused then
+            BG.startPaused = false
+            is_playing = false
+            if playFullBtn then setT(playFullBtn, "PLAY") end
+            return
+          end
           mp.start()
           is_playing = true
           if playFullBtn then setT(playFullBtn, "PAUSE") end
@@ -10017,6 +10028,104 @@ local function avWorker(ctxObj, optsStr)
       endTimeBtn.setText("End Time: " .. t)
       Toast.makeText(ctx, "End time set to " .. t, Toast.LENGTH_SHORT).show()
     end
+  end
+  function BG.seekTo(ms)
+    pcall(function()
+      if SDK >= 26 then
+        videoPreviewPlayer.seekTo(ms, 3)
+       else
+        videoPreviewPlayer.seekTo(ms)
+      end
+    end)
+  end
+  function BG.position()
+    if active_preview_mode ~= 0 and videoPreviewPlayer then
+      if active_preview_mode == 3 and BG.readyPlayer ~= videoPreviewPlayer then
+        return BG.pending or BG.lastPos or 0
+      end
+      pcall(function() BG.lastPos = videoPreviewPlayer.getCurrentPosition() end)
+    end
+    return BG.lastPos or 0
+  end
+  function BG.seek(ms)
+    if not primary_file_uri then
+      Toast.makeText(ctx, "Select a media file first", Toast.LENGTH_SHORT).show()
+      return
+    end
+    local total = primary_file_duration or 0
+    ms = math.floor(math.max(0, ms))
+    if total > 0 then ms = math.floor(math.min(ms, total)) end
+    BG.lastPos = ms
+    if active_preview_mode == 3 and videoPreviewPlayer then
+      if BG.readyPlayer == videoPreviewPlayer then
+        BG.seekTo(ms)
+       else
+        BG.pending = ms
+      end
+     else
+      BG.pending = ms
+      BG.startPaused = true
+      playFull()
+    end
+    if posTV then setT(posTV, "Current position: " .. formatTimeMs(ms)) end
+  end
+  function BG.addSeek(parent)
+    BG.pending, BG.startPaused, BG.lastPos = nil, false, 0
+    local box = LinearLayout(ctx)
+    box.setOrientation(1)
+    local bar = SeekBar(ctx)
+    bar.setPadding(30, 25, 30, 25)
+    bar.setContentDescription("Position slider")
+    bar.setMax(math.floor(primary_file_duration or 0))
+    pcall(function() bar.setKeyProgressIncrement(5000) end)
+    local dragging = false
+    bar.setOnSeekBarChangeListener(SeekBar.OnSeekBarChangeListener{
+      onProgressChanged = function(sb, value, fromUser)
+        if fromUser then
+          BG.seek(value)
+          sb.setContentDescription("Position " .. formatTimeMs(value))
+        end
+      end,
+      onStartTrackingTouch = function() dragging = true end,
+      onStopTrackingTouch = function() dragging = false end
+    })
+    box.addView(bar)
+    local row = LinearLayout(ctx)
+    row.setOrientation(0)
+    local function add(text, step)
+      local b = Button(ctx)
+      setT(b, text)
+      b.setBackgroundColor(0xFF455A64)
+      b.setTextColor(0xFFFFFFFF)
+      local lp = LinearLayout.LayoutParams(0, -2, 1)
+      lp.setMargins(6, 6, 6, 6)
+      b.setOnClickListener(function()
+        BG.seek(BG.position() + step)
+        bar.setProgress(math.floor(BG.position()))
+      end)
+      row.addView(b, lp)
+    end
+    add("REWIND 10 SEC", -10000)
+    add("FORWARD 10 SEC", 10000)
+    box.addView(row)
+    parent.addView(box)
+    local tick
+    tick = Runnable{
+      run = function()
+        if box.getParent() == nil then return end
+        local total = math.floor(primary_file_duration or 0)
+        if bar.getMax() ~= total then
+          bar.setMax(total)
+          BG.lastPos = 0
+          bar.setProgress(0)
+        end
+        if not dragging and is_playing and videoPreviewPlayer then
+          bar.setProgress(math.floor(BG.position()))
+        end
+        uiHandler.postDelayed(tick, 300)
+      end
+    }
+    uiHandler.postDelayed(tick, 300)
   end
   local opHistory = {}
   local opSpinner = nil
@@ -11434,11 +11543,12 @@ local function avWorker(ctxObj, optsStr)
                 deess = { f = 5500, thr = 0.05, amt = 0.5 }, trim = -1 },
               [6] = { eq = { { "hp", 70, 0, 0.7 }, { "pk", 3500, 2, 0.9 }, { "hs", 5500, 6, 0.7 } },
               deess = { f = 6000, thr = 0.045, amt = 0.6 }, trim = -3 },
-              [7] = { eq = { { "hp", 70, 0, 0.7 }, { "ls", 110, 3, 0.7 }, { "pk", 330, -1.5, 1.0 }, { "pk", 3000, 2.5, 0.9 }, { "hs", 10000, 2.5, 0.7 } },
-                comp = { thr = 0.22, ratio = 2, att = 15, rel = 160, make = 0 },
-                deess = { f = 5500, thr = 0.06, amt = 0.4 }, sat = 0.15, trim = -1 },
-              [8] = { eq = { { "hp", 80, 0, 0.7 }, { "ls", 100, 3, 0.7 }, { "pk", 350, -2, 1.0 }, { "pk", 4000, 3, 0.9 }, { "hs", 11000, 3.5, 0.7 } },
-              comp = { thr = 0.2, ratio = 2.5, att = 10, rel = 110, make = 0.5 }, trim = -2 },
+              [7] = { eq = { { "hp", 75, 0, 0.7 }, { "ls", 160, 4.5, 0.7 }, { "pk", 380, -4, 1.0 }, { "pk", 2800, 4.5, 0.9 }, { "hs", 9000, 5.5, 0.7 } },
+                comp = { thr = 0.17, ratio = 3.2, att = 12, rel = 180, make = 3 },
+                deess = { f = 5500, thr = 0.05, amt = 0.55 }, sat = 0.22, trim = -2 },
+              [8] = { eq = { { "hp", 90, 0, 0.7 }, { "ls", 110, 3.5, 0.7 }, { "pk", 350, -4, 1.0 }, { "pk", 1200, -1.5, 1.0 }, { "pk", 4200, 5, 0.9 }, { "hs", 11000, 6.5, 0.7 } },
+              comp = { thr = 0.14, ratio = 4, att = 6, rel = 90, make = 4 },
+              deess = { f = 6200, thr = 0.05, amt = 0.55 }, sat = 0.3, trim = -2 },
               [9] = { eq = { { "hp", 110, 0, 0.7 }, { "ls", 150, 4, 0.7 }, { "pk", 2800, 4.5, 1.1 } },
                 comp = { thr = 0.15, ratio = 4, att = 3, rel = 80, make = 3 },
                 deess = { f = 5500, thr = 0.05, amt = 0.5 }, sat = 0.4, trim = -1 },
@@ -13144,7 +13254,7 @@ local function avWorker(ctxObj, optsStr)
                 [1] = { fc0 = 5200, dark = 0.86, fcMin = 1500, pan = 1, hp = 0, gexp = 1, wob = 0, spread = 0, sat = 0 },
                 [2] = { fc0 = 15000, dark = 0.95, fcMin = 8000, pan = 0, hp = 120, gexp = 1, wob = 0, spread = 0, sat = 0 },
                 [3] = { fc0 = 4300, dark = 0.84, fcMin = 1300, pan = 1, hp = 140, gexp = 1, wob = 1, spread = 0, sat = 0.5 },
-                [4] = { fc0 = 7500, dark = 0.9, fcMin = 2500, pan = 2, hp = 100, gexp = 1, wob = 0, spread = 0, sat = 0 },
+                [4] = { fc0 = 5200, dark = 0.86, fcMin = 1800, pan = 2, hp = 220, gexp = 0.85, wob = 0, spread = 0, sat = 0 },
                 [5] = { fc0 = 6500, dark = 0.8, fcMin = 2500, pan = 0, hp = 150, gexp = 1.8, wob = 0, spread = 0, sat = 0 },
                 [6] = { fc0 = 3800, dark = 0.82, fcMin = 1200, pan = 3, hp = 90, gexp = 0.9, wob = 0.5, spread = 0.06, sat = 0 },
                 [7] = { fc0 = 3000, dark = 0.97, fcMin = 2200, pan = 0, hp = 450, gexp = 1, wob = 0, spread = 0, sat = 0.3 },
@@ -13170,7 +13280,7 @@ local function avWorker(ctxObj, optsStr)
                      elseif ety.pan == 0 then
                       pan = 0.8
                      elseif ety.pan == 2 then
-                      if (c == 0) == odd then pan = 1.0 else pan = 0.1 end
+                      if (c == 0) == odd then pan = 0.85 else pan = 0.04 end
                      else
                       local m3 = k % 3
                       if m3 == 1 then
@@ -13207,6 +13317,37 @@ local function avWorker(ctxObj, optsStr)
                   if EC.dFr[k] > maxFr then maxFr = EC.dFr[k] end
                 end
                 EC.span = (math.ceil(maxFr + EC.wobFr) + 2) * ch
+              end
+              EC.nTaps = count
+              if echoType == 4 and count > 0 then
+                EC.fracOn = true
+                local n, maxFr = count, 0
+                for k = 1, count do
+                  EC.dFr[k] = (D / ch) * k
+                  EC.sinPh[k], EC.cosPh[k] = 0, 1
+                  local lv = g ^ (k * ety.gexp)
+                  for j = 1, 2 do
+                    n = n + 1
+                    EC.dFr[n] = EC.dFr[k] + rate * ((j == 1) and 0.023 or 0.047)
+                    EC.sinPh[n], EC.cosPh[n] = 0, 1
+                    local fc = math.min(rate * 0.45, (j == 1) and 3200 or 2200)
+                    tapLA[n] = 1 - math.exp(-2 * math.pi * fc / rate)
+                    for c = 0, ch - 1 do
+                      local pan = 0.3
+                      if ch == 2 and j == 1 then
+                        if (c == 0) == (k % 2 == 1) then pan = 0.15 else pan = 0.42 end
+                      end
+                      gk[c][n] = lv * pan
+                      tapSt[c][n] = 0
+                      EC.tapHp[c][n] = 0
+                    end
+                  end
+                end
+                for k = 1, n do
+                  if EC.dFr[k] > maxFr then maxFr = EC.dFr[k] end
+                end
+                EC.nTaps = n
+                EC.span = (math.ceil(maxFr) + 2) * ch
               end
               -- Echo Clarity: the echo is lowered while the voice is speaking and comes back in the gaps
               EC.duckAmt = (echoDuck == 1) and 0.45 or ((echoDuck == 2) and 0.8 or 0)
@@ -13609,7 +13750,7 @@ local function avWorker(ctxObj, optsStr)
                       EC.lfoS = sin(ph)
                       EC.lfoC = cos(ph)
                     end
-                    for k = 1, count do
+                    for k = 1, EC.nTaps do
                       local raw
                       if fracOn then
                         local df = EC.dFr[k] + EC.wobFr * (EC.lfoS * EC.cosPh[k] + EC.lfoC * EC.sinPh[k])
@@ -14099,7 +14240,7 @@ local function avWorker(ctxObj, optsStr)
               for i = from, dynamicLayout.getChildCount() - 1 do
                 dynamicLayout.getChildAt(i).setVisibility(v)
               end
-              for i = 2, previewContainer.getChildCount() - 1 do
+              for i = 3, previewContainer.getChildCount() - 1 do
                 previewContainer.getChildAt(i).setVisibility(v)
               end
             end
@@ -14234,6 +14375,7 @@ local function avWorker(ctxObj, optsStr)
             posTV.setTextSize(14)
             posTV.setPadding(0, 10, 0, 10)
             previewContainer.addView(posTV)
+            BG.addSeek(previewContainer)
             local setStartBtn = Button(ctx)
             setT(setStartBtn, "SET START FROM CURRENT")
             setStartBtn.setBackgroundColor(0xFF03A9F4)
@@ -14429,6 +14571,7 @@ local function avWorker(ctxObj, optsStr)
             posTV.setTextSize(14)
             posTV.setPadding(0, 10, 0, 10)
             previewContainer.addView(posTV)
+            BG.addSeek(previewContainer)
             partButton(previewContainer, "SET START FROM CURRENT", 0xFF03A9F4, function() setFromCurrent(true) end)
             partButton(previewContainer, "SET END FROM CURRENT", 0xFF03A9F4, function() setFromCurrent(false) end)
             addPartPlayers()
@@ -14496,6 +14639,7 @@ local function avWorker(ctxObj, optsStr)
             posTV.setTextSize(14)
             posTV.setPadding(0, 10, 0, 10)
             previewContainer.addView(posTV)
+            BG.addSeek(previewContainer)
             local caSetStart = Button(ctx)
             setT(caSetStart, "SET START FROM CURRENT")
             caSetStart.setBackgroundColor(0xFF03A9F4)
@@ -14589,6 +14733,7 @@ local function avWorker(ctxObj, optsStr)
             posTV.setTextSize(14)
             posTV.setPadding(0, 10, 0, 10)
             previewContainer.addView(posTV)
+            BG.addSeek(previewContainer)
             local fxSetStart = Button(ctx)
             setT(fxSetStart, "SET START FROM CURRENT")
             fxSetStart.setBackgroundColor(0xFF03A9F4)
@@ -14658,6 +14803,7 @@ local function avWorker(ctxObj, optsStr)
             posTV.setTextSize(14)
             posTV.setPadding(0, 10, 0, 10)
             previewContainer.addView(posTV)
+            BG.addSeek(previewContainer)
             local setSplitBtn = Button(ctx)
             setT(setSplitBtn, "SET SPLIT TIME FROM CURRENT")
             setSplitBtn.setBackgroundColor(0xFF03A9F4)
