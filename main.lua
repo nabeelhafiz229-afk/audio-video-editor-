@@ -1,4 +1,4 @@
-APP_VERSION = "3.7"
+APP_VERSION = "3.8"
 require "import"
 import "android.widget.*"
 import "android.view.*"
@@ -6675,6 +6675,43 @@ local function avWorker(ctxObj, optsStr)
     local pcallSuccess, pcallErr = pcall(function()
       local timestamp = SimpleDateFormat("HHmmss").format(Date())
       local pfd = ctx.getContentResolver().openFileDescriptor(primary_file_uri, "r")
+      local mp3Trim = false
+      if OP ~= 0 and OP ~= 3 and OP ~= 24 then
+        local hasV, badAudio, isMp3 = false, false, false
+        pcall(function()
+          local cfd = ctx.getContentResolver().openFileDescriptor(primary_file_uri, "r")
+          local ex = MediaExtractor()
+          ex.setDataSource(cfd.getFileDescriptor())
+          for i = 0, ex.getTrackCount() - 1 do
+            local mime = tostring(ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME))
+            if mime:find("^video/") then hasV = true end
+            if mime:find("^audio/") and mime ~= "audio/mp4a-latm" and mime ~= "audio/3gpp" and mime ~= "audio/amr-wb" then
+              badAudio = true
+              if mime == "audio/mpeg" then isMp3 = true end
+            end
+          end
+          ex.release()
+          cfd.close()
+        end)
+        mp3Trim = isMp3 and not hasV and OP == 2
+        if badAudio and (hasV or OP == 2) and not mp3Trim then
+          local PFD = luajava.bindClass("android.os.ParcelFileDescriptor")
+          local aacPath = tmpFile("compat_audio.m4a")
+          local rotation = hasV and getRotation(primary_file_uri) or 0
+          compressAudioFile(pfd, aacPath, 192000, function(v) setProgress(v * 0.3) end, primary_file_duration)
+          pcall(function() pfd.close() end)
+          local ready = aacPath
+          if hasV then
+            ready = tmpFile("compat_video.mp4")
+            local vfd = ctx.getContentResolver().openFileDescriptor(primary_file_uri, "r")
+            muxVideoAudio(ready, function(ex) ex.setDataSource(vfd.getFileDescriptor()) end,
+            function(ex) ex.setDataSource(aacPath) end, rotation, 1)
+            vfd.close()
+          end
+          primary_file_uri = Uri.fromFile(File(ready))
+          pfd = PFD.open(File(ready), 268435456)
+        end
+      end
       if OP == 24 then
         if #batchUris == 0 then error("Select at least one file") end
         pcall(function() pfd.close() end)
@@ -8237,6 +8274,80 @@ local function avWorker(ctxObj, optsStr)
             pcall(function() File(outPath).delete() end)
             error(err2, 0)
           end
+         elseif OP == 2 and mp3Trim then
+          local deleting = P.trimMode == "delete"
+          local ranges = {}
+          for _, item in ipairs(P.trimRanges or {}) do
+            local a, b = tostring(item):match("^([%d%.]+),([%d%.]+)$")
+            a, b = tonumber(a), tonumber(b)
+            if a and b and b > a then ranges[#ranges + 1] = { a, b } end
+          end
+          if #ranges == 0 then
+            local a, b = tonumber(P.startMs) or 0, tonumber(P.endMs) or 0
+            if b == 0 then b = primary_file_duration end
+            if b <= a then error("Set valid Start and End times, or add parts to the list") end
+            ranges[1] = { a, b }
+          end
+          table.sort(ranges, function(a, b) return a[1] < b[1] end)
+          local groups = {}
+          if deleting then
+            local keep, from = {}, 0
+            for _, r in ipairs(ranges) do
+              if r[1] > from then keep[#keep + 1] = { from, r[1] } end
+              if r[2] > from then from = r[2] end
+            end
+            if not primary_file_duration or primary_file_duration <= 0 or from < primary_file_duration then
+              keep[#keep + 1] = { from, math.huge }
+            end
+            if #keep == 0 then error("Nothing is left after deleting the selected parts") end
+            groups[1] = keep
+           else
+            for i, r in ipairs(ranges) do groups[i] = { r } end
+          end
+          local PFD = luajava.bindClass("android.os.ParcelFileDescriptor")
+          local base = (deleting and "Deleted_" or "Trimmed_") .. timestamp
+          for i, group in ipairs(groups) do
+            local partName = (#groups > 1) and (base .. "_part" .. i .. ".m4a") or (base .. ".m4a")
+            if i == 1 then outName = partName end
+            local partPath = getDownloadPath(partName)
+            local raw = tmpFile("mp3cut_" .. timestamp .. "_" .. i .. ".mp3")
+            local ex = MediaExtractor()
+            ex.setDataSource(pfd.getFileDescriptor())
+            for t = 0, ex.getTrackCount() - 1 do
+              if tostring(ex.getTrackFormat(t).getString(MediaFormat.KEY_MIME)):find("^audio/") then
+                ex.selectTrack(t)
+                break
+              end
+            end
+            local out = luajava.bindClass("java.io.FileOutputStream")(raw)
+            local channel = out.getChannel()
+            local buffer = ByteBuffer.allocateDirect(65536)
+            local lastEnd = group[#group][2] * 1000
+            local index, count, keptUs = 1, 0, 0
+            while true do
+              local t = ex.getSampleTime()
+              if t < 0 or t >= lastEnd then break end
+              while group[index] and t >= group[index][2] * 1000 do index = index + 1 end
+              if group[index] and t >= group[index][1] * 1000 then
+                if ex.readSampleData(buffer, 0) < 0 then break end
+                channel.write(buffer)
+                keptUs = keptUs + 26000
+              end
+              count = count + 1
+              if count % 500 == 0 then checkCancel() end
+              ex.advance()
+            end
+            out.close()
+            ex.release()
+            if keptUs == 0 then error("No sound was found in selected part " .. i) end
+            local rfd = PFD.open(File(raw), 268435456)
+            compressAudioFile(rfd, partPath, 192000,
+            function(v) setProgress((i - 1 + v / 100) * 95 / #groups) end, math.floor(keptUs / 1000))
+            pcall(function() rfd.close() end)
+            pcall(function() File(raw).delete() end)
+            if #groups > 1 then outList[#outList + 1] = partName end
+          end
+          pcall(function() pfd.close() end)
          elseif OP == 2 and P.trimMode == "delete" then
           local ex = MediaExtractor()
           ex.setDataSource(pfd.getFileDescriptor())
