@@ -1,4 +1,4 @@
-APP_VERSION = "3.8"
+APP_VERSION = "3.7"
 require "import"
 import "android.widget.*"
 import "android.view.*"
@@ -3703,6 +3703,19 @@ local function avWorker(ctxObj, optsStr)
           end
           return
         end
+        if rate2 == rate and ch2 == 1 and ch == 2 then
+          src:seek("set", 0)
+          local bytesLeft = outFrames * 2
+          while bytesLeft > 0 do
+            checkCancel()
+            local d = src:read(math.min(65536, bytesLeft))
+            if not d or #d < 2 then break end
+            dest:write((d:gsub("..", "%0%0")))
+            bytesLeft = bytesLeft - #d
+            written = written + floor(#d / 2)
+          end
+          return
+        end
         local ratio = rate2 / rate
         local out = {}
         local i = 0
@@ -3768,10 +3781,10 @@ local function avWorker(ctxObj, optsStr)
       pcall(function() dest:close() end)
       if not ok then error(err, 0) end
     end
-    local function getMergeTrimBounds(path, rate, enabled)
+    local function getMergeTrimBounds(path, rate, enabled, ch)
       local f = assert(io.open(path, "rb"))
       local bytes = f:seek("end") or 0
-      local frames = math.floor(bytes / 2)
+      local frames = math.floor(bytes / (2 * ch))
       local first, last = nil, nil
       if enabled and frames > 0 then
         f:seek("set", 0)
@@ -3792,6 +3805,7 @@ local function avWorker(ctxObj, optsStr)
         end
       end
       f:close()
+      if first then first, last = first // ch, last // ch end
       local a, b = 0, frames
       local minGap = math.floor(rate * 0.30)
       if enabled and first then
@@ -3804,12 +3818,12 @@ local function avWorker(ctxObj, optsStr)
       if b < a then a, b = 0, frames end
       return a, b
     end
-    local function joinMergePcm(destPath, srcPath, startFrame, endFrame, crossfadeFrames, previousTrackFrames)
+    local function joinMergePcm(destPath, srcPath, startFrame, endFrame, crossfadeFrames, previousTrackFrames, ch)
       local src = assert(io.open(srcPath, "rb"))
       local dst = assert(io.open(destPath, "r+b"))
       local srcFrames = math.max(0, endFrame - startFrame)
       local dstBytes = dst:seek("end") or 0
-      local dstFrames = math.floor(dstBytes / 2)
+      local dstFrames = math.floor(dstBytes / (2 * ch))
       local previousAvailable = previousTrackFrames or dstFrames
       local overlap = math.min(crossfadeFrames or 0, math.floor(srcFrames / 2), math.floor(previousAvailable / 2), math.floor(dstFrames / 2))
       local ok, err = pcall(function()
@@ -3820,29 +3834,29 @@ local function avWorker(ctxObj, optsStr)
             checkCancel()
             local count = math.min(4096, overlap - done)
             local tailFrame = tailStart + done
-            dst:seek("set", tailFrame * 2)
-            local tailData = assert(dst:read(count * 2))
-            src:seek("set", (startFrame + done) * 2)
-            local headData = assert(src:read(count * 2))
-            local old = { string.unpack("<" .. string.rep("h", count), tailData) }
-            local new = { string.unpack("<" .. string.rep("h", count), headData) }
+            dst:seek("set", tailFrame * 2 * ch)
+            local tailData = assert(dst:read(count * 2 * ch))
+            src:seek("set", (startFrame + done) * 2 * ch)
+            local headData = assert(src:read(count * 2 * ch))
+            local old = { string.unpack("<" .. string.rep("h", count * ch), tailData) }
+            local new = { string.unpack("<" .. string.rep("h", count * ch), headData) }
             local mixed = {}
-            for i = 1, count do
-              local t = (overlap <= 1) and 1 or ((done + i - 1) / (overlap - 1))
+            for i = 1, count * ch do
+              local t = (overlap <= 1) and 1 or ((done + (i - 1) // ch) / (overlap - 1))
               local ga = math.cos(t * math.pi * 0.5)
               local gb = math.sin(t * math.pi * 0.5)
               local v = old[i] * ga + new[i] * gb
               if v > 32767 then v = 32767 elseif v < -32768 then v = -32768 end
               mixed[i] = math.floor(v + (v >= 0 and 0.5 or -0.5))
             end
-            dst:seek("set", tailFrame * 2)
-            dst:write(string.pack("<" .. string.rep("h", count), table.unpack(mixed)))
+            dst:seek("set", tailFrame * 2 * ch)
+            dst:write(string.pack("<" .. string.rep("h", count * ch), table.unpack(mixed)))
             done = done + count
           end
         end
-        src:seek("set", (startFrame + overlap) * 2)
+        src:seek("set", (startFrame + overlap) * 2 * ch)
         dst:seek("end")
-        local left = math.max(0, endFrame - startFrame - overlap) * 2
+        local left = math.max(0, endFrame - startFrame - overlap) * 2 * ch
         while left > 0 do
           checkCancel()
           local data = src:read(math.min(262144, left))
@@ -3856,11 +3870,11 @@ local function avWorker(ctxObj, optsStr)
       if not ok then error(err, 0) end
       return overlap
     end
-    local function applyMergeEdgeFades(path, requestedFrames)
+    local function applyMergeEdgeFades(path, requestedFrames, ch)
       local f = assert(io.open(path, "r+b"))
       local ok, err = pcall(function()
         local bytes = f:seek("end") or 0
-        local total = math.floor(bytes / 2) -- normalized merge PCM is mono, 16-bit
+        local total = math.floor(bytes / (2 * ch))
         if total < 4 then return end
         local edge = math.min(math.max(0, math.floor(requestedFrames or 0)), math.floor(total / 4))
         if edge < 2 then return end
@@ -3868,14 +3882,14 @@ local function avWorker(ctxObj, optsStr)
         while pos < total do
           checkCancel()
           local count = math.min(8192, total - pos)
-          f:seek("set", pos * 2)
-          local data = assert(f:read(count * 2))
-          local got = math.floor(#data / 2)
+          f:seek("set", pos * 2 * ch)
+          local data = assert(f:read(count * 2 * ch))
+          local got = math.floor(#data / (2 * ch))
           if got <= 0 then break end
-          local vals = { string.unpack("<" .. string.rep("h", got), data) }
+          local vals = { string.unpack("<" .. string.rep("h", got * ch), data) }
           local out = {}
-          for i = 1, got do
-            local frame = pos + i - 1
+          for i = 1, got * ch do
+            local frame = pos + (i - 1) // ch
             local gain = 1
             if frame < edge then
               local t = frame / (edge - 1)
@@ -3891,8 +3905,8 @@ local function avWorker(ctxObj, optsStr)
             if v > 32767 then v = 32767 elseif v < -32768 then v = -32768 end
             out[i] = math.floor(v + (v >= 0 and 0.5 or -0.5))
           end
-          f:seek("set", pos * 2)
-          f:write(string.pack("<" .. string.rep("h", got), table.unpack(out, 1, got)))
+          f:seek("set", pos * 2 * ch)
+          f:write(string.pack("<" .. string.rep("h", got * ch), table.unpack(out, 1, got * ch)))
           pos = pos + got
         end
       end)
@@ -3921,18 +3935,26 @@ local function avWorker(ctxObj, optsStr)
           end
           items[idx] = { pcm = pcm, rate = r, ch = c }
         end
-        local rate, ch = 44100, 1
+        local rate, ch = items[1].rate, 1
+        for _, it in ipairs(items) do
+          if it.rate ~= rate then rate = 44100 end
+          if it.ch >= 2 then ch = 2 end
+        end
+        if rate ~= 48000 then rate = 44100 end
         File(pcmAll).delete()
         local emptyMerge = assert(io.open(pcmAll, "wb"))
         emptyMerge:close()
         local normalized = {}
         for idx, it in ipairs(items) do
           checkCancel()
-          local norm = tmpFile("mrgn_" .. stamp .. "_" .. idx .. ".pcm")
-          temps[#temps + 1] = norm
-          appendPcm(norm, it.pcm, it.rate, it.ch, rate, ch)
-          File(it.pcm).delete()
-          local a, b = getMergeTrimBounds(norm, rate, mergeOptions.removeSilence == true)
+          local norm = it.pcm
+          if it.rate ~= rate or it.ch ~= ch then
+            norm = tmpFile("mrgn_" .. stamp .. "_" .. idx .. ".pcm")
+            temps[#temps + 1] = norm
+            appendPcm(norm, it.pcm, it.rate, it.ch, rate, ch)
+            File(it.pcm).delete()
+          end
+          local a, b = getMergeTrimBounds(norm, rate, mergeOptions.removeSilence == true, ch)
           normalized[idx] = { path = norm, first = a, last = b }
           if onProgress then onProgress(65 + idx / n * 12) end
         end
@@ -3946,14 +3968,14 @@ local function avWorker(ctxObj, optsStr)
           if it.last > it.first then
             local trackFrames = it.last - it.first
             local overlapped = joinMergePcm(pcmAll, it.path, it.first, it.last,
-            idx > 1 and fadeFrames or 0, previousTrackFrames)
+            idx > 1 and fadeFrames or 0, previousTrackFrames, ch)
             previousTrackFrames = math.max(0, trackFrames - (overlapped or 0))
           end
           if onProgress then onProgress(77 + idx / n * 8) end
         end
         if (File(pcmAll).length() or 0) <= 0 then error("No audio remained after processing the selected files") end
         if mergeOptions.crossfade == true and fadeFrames > 1 then
-          applyMergeEdgeFades(pcmAll, fadeFrames)
+          applyMergeEdgeFades(pcmAll, fadeFrames, ch)
         end
         encodePcmToM4a(pcmAll, outPath, rate, ch, 192000, function(p)
           if onProgress then onProgress(85 + p * 0.14) end
@@ -3967,8 +3989,9 @@ local function avWorker(ctxObj, optsStr)
         error(err, 0)
       end
     end
-    local function mergeVideoFiles(uris, outPath, onProgress)
+    local function mergeVideoFiles(uris, outPath, onProgress, videoOnly)
       local muxer = nil
+      local segments = {}
       local ok, err = pcall(function()
         local pfd0 = ctx.getContentResolver().openFileDescriptor(uris[1], "r")
         local ex0 = MediaExtractor()
@@ -3989,6 +4012,7 @@ local function avWorker(ctxObj, optsStr)
         end
         ex0.release()
         pfd0.close()
+        if videoOnly then aFmt, aMime = nil, nil end
         if not vFmt then error("The first file has no video") end
         muxer = newMuxer(outPath)
         local vOut = muxer.addTrack(vFmt)
@@ -4066,6 +4090,7 @@ local function avWorker(ctxObj, optsStr)
           ex.release()
           pfd.close()
           offset = offset + maxEnd
+          segments[k] = maxEnd
           if onProgress then onProgress(k * 99 / #uris) end
         end
         muxer.stop()
@@ -4077,6 +4102,7 @@ local function avWorker(ctxObj, optsStr)
         pcall(function() File(outPath).delete() end)
         error(err, 0)
       end
+      return segments
     end
     local function probeMedia(uri)
       local JArray = luajava.bindClass("java.lang.reflect.Array")
@@ -4716,6 +4742,57 @@ local function avWorker(ctxObj, optsStr)
         local okr, errr = pcall(mergeVideoFiles, uris, outPath, onProgress)
         if okr then return end
         if tostring(errr):find("Cancelled", 1, true) then error(errr, 0) end
+      end
+      local samePicture = true
+      for k = 2, #probes do
+        local x, y = probes[1], probes[k]
+        if y.vmime ~= x.vmime or y.w ~= x.w or y.h ~= x.h or y.rot ~= x.rot or y.csd0 ~= x.csd0 or y.csd1 ~= x.csd1 then
+          samePicture = false
+        end
+      end
+      if samePicture then
+        local vTmp = tmpFile("mvv_" .. stamp .. ".mp4")
+        local aTmp = tmpFile("mva_" .. stamp .. ".m4a")
+        local pcm = tmpFile("mvp_" .. stamp .. ".pcm")
+        local part = tmpFile("mvq_" .. stamp .. ".pcm")
+        local okf, errf = pcall(function()
+          local segments = mergeVideoFiles(uris, vTmp, function(v) if onProgress then onProgress(v * 0.3) end end, true)
+          local rate, ch = 44100, 2
+          File(pcm).delete()
+          assert(io.open(pcm, "wb")):close()
+          local anySound = false
+          for k, uri in ipairs(uris) do
+            checkCancel()
+            local target = math.floor(segments[k] * rate / 1000000)
+            local written = 0
+            if probes[k].hasAudio then
+              File(part).delete()
+              local fd = ctx.getContentResolver().openFileDescriptor(uri, "r")
+              local r, c = decodeAudioToPcm(fd, part, function(v)
+                if onProgress then onProgress(30 + (k - 1 + v / 100) * 40 / #uris) end
+              end, probes[k].durUs / 1000, true)
+              pcall(function() fd.close() end)
+              if r then
+                written = appendPcm(pcm, part, r, c, rate, ch, target)
+                anySound = true
+              end
+            end
+            if target > written then appendSilence(pcm, target - written, ch) end
+          end
+          if anySound then
+            encodePcmToM4a(pcm, aTmp, rate, ch, 192000, function(v) if onProgress then onProgress(70 + v * 0.2) end end)
+            muxVideoAudio(outPath, function(ex) ex.setDataSource(vTmp) end,
+            function(ex) ex.setDataSource(aTmp) end, getRotation(uris[1]), 1)
+           else
+            mergeVideoFiles(uris, outPath, nil, true)
+          end
+        end)
+        for _, t in ipairs({ vTmp, aTmp, pcm, part }) do
+          pcall(function() File(t).delete() end)
+        end
+        if okf then return end
+        pcall(function() File(outPath).delete() end)
+        if tostring(errf):find("Cancelled", 1, true) then error(errf, 0) end
       end
       mergeVideoTranscode(uris, probes, outPath, onProgress, stamp)
     end
